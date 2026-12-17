@@ -853,8 +853,7 @@ const emailService = {
 			},
 			body: JSON.stringify({
 				Recipients: recipients,
-				Content: content,
-				Options: { TrackOpens: false, TrackClicks: false }
+				Content: content
 			})
 		});
 		return { id: data?.MessageID || data?.TransactionID };
