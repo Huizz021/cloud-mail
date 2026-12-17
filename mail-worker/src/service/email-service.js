@@ -701,8 +701,8 @@ const emailService = {
 		if (!routes || typeof routes !== 'object') {
 			routes = {
 				'huizz.dpdns.org': ['resend'],
-				'huizzm.dpdns.org': ['sendpulse', 'elastic', 'brevo'],
-				'huizzm021.loc.cc': ['sendpulse', 'elastic', 'brevo'],
+				'huizzm.dpdns.org': ['elastic', 'sendpulse', 'brevo'],
+				'huizzm021.loc.cc': ['elastic', 'sendpulse', 'brevo'],
 				'*': ['elastic', 'brevo']
 			};
 		}
