@@ -501,8 +501,12 @@ const emailService = {
 		const resendToken = resendTokens[domain];
 		const useCloudflareEmail = !!c.env.email;
 
+		// 按发件域名路由发信渠道：SEND_ROUTES 环境变量（JSON）优先，
+		// 未配置时默认 huizz.dpdns.org 走 Resend、其余域名 Brevo 主力 Elastic 备用。
+		const sendChannels = this.resolveSendChannels(c, domain, resendToken);
+
 		//如果接收方存在站外邮箱，又没有发信服务
-		if (!useCloudflareEmail && !resendToken && !allInternal) {
+		if (!useCloudflareEmail && sendChannels.length === 0 && !allInternal) {
 			throw new BizError(t('noSendProvider'));
 		}
 
@@ -556,7 +560,7 @@ const emailService = {
 
 		// sendParams 用于渠道请求，saveParams 保留保存记录所需的账号、权限和附件数据。
 		const context = {
-			separate, allInternal, useCloudflareEmail, resendToken, sendParams,
+			separate, allInternal, useCloudflareEmail, resendToken, sendChannels, sendParams,
 			saveParams: {
 				accountId, userId, name, subject, text, html,
 				sendEmail: accountRow.email,
@@ -567,10 +571,13 @@ const emailService = {
 			}
 		};
 
-		// 全部站内收件人走本地投递；存在站外收件人时优先 CF，其次 Resend。
+		// 全部站内收件人走本地投递；站外按域名路由渠道，
+		// 路由为空时才回退旧逻辑（CF 优先，其次 Resend）。
 		let deliveries;
 		if (allInternal) {
 			deliveries = this.sendInternal(c, context);
+		} else if (sendChannels.length > 0) {
+			deliveries = this.sendExternal(c, context);
 		} else if (useCloudflareEmail) {
 			deliveries = this.sendCloudflare(c, context);
 		} else {
@@ -678,6 +685,179 @@ const emailService = {
 			}));
 		}
 		yield { emails };
+	},
+
+	// 解析发件域名对应的渠道顺序，只保留已配置密钥的渠道。
+	// SEND_ROUTES 示例：{"huizz.dpdns.org":["resend"],"*":["brevo","elastic"]}
+	resolveSendChannels(c, domain, resendToken) {
+		let routes = null;
+		if (c.env.SEND_ROUTES) {
+			try {
+				routes = JSON.parse(c.env.SEND_ROUTES);
+			} catch {
+				routes = null;
+			}
+		}
+		if (!routes || typeof routes !== 'object') {
+			routes = { 'huizz.dpdns.org': ['resend'], '*': ['brevo', 'elastic'] };
+		}
+		const list = routes[domain] || routes['*'] || [];
+		const available = {
+			resend: !!resendToken,
+			brevo: !!c.env.BREVO_API_KEY,
+			elastic: !!c.env.ELASTIC_API_KEY
+		};
+		return (Array.isArray(list) ? list : []).filter(channel => available[channel]);
+	},
+
+	// 外部渠道发送：按路由顺序尝试，主力明确拒绝（收到 HTTP 错误响应）才切备用；
+	// 网络超时等未收到响应的错误不切换，避免备用重复发送。
+	async *sendExternal(c, { separate, sendChannels, resendToken, sendParams, saveParams }) {
+		const recipientGroups = separate
+			? sendParams.receiveEmail.map(address => [address])
+			: [sendParams.receiveEmail];
+		for (const receiveEmail of recipientGroups) {
+			const params = { ...sendParams, receiveEmail };
+			let result = null;
+			let lastError = null;
+			for (const channel of sendChannels) {
+				try {
+					if (channel === 'resend') {
+						const res = await this.sendByResend(resendToken, params);
+						if (res.error) {
+							const error = new Error(`Resend 发送失败：${res.error.message || res.error.name || 'unknown'}`);
+							error.providerRejected = true;
+							throw error;
+						}
+						result = { id: res.data?.id };
+					} else if (channel === 'brevo') {
+						result = await this.sendByBrevo(c.env.BREVO_API_KEY, params);
+					} else if (channel === 'elastic') {
+						result = await this.sendByElastic(c.env.ELASTIC_API_KEY, params);
+					}
+					result = { ...result, channel };
+					break;
+				} catch (error) {
+					lastError = error;
+					if (!error.providerRejected) {
+						break;
+					}
+				}
+			}
+			if (!result) {
+				if (!separate) throw lastError;
+				yield { error: { message: lastError.message } };
+				return;
+			}
+			const providerId = result.channel === 'resend'
+				? result.id
+				: `${result.channel}:${result.id || ''}`;
+			const emailResult = await this.saveSentEmail(c, {
+				...saveParams, receiveEmail, providerId
+			});
+			yield { emails: [emailResult] };
+		}
+	},
+
+	// 渠道 HTTP 错误统一包装：标记 providerRejected 表示对方已明确拒绝，可安全切备用。
+	async providerFetch(providerName, url, options) {
+		const response = await fetch(url, options);
+		const text = await response.text();
+		let data = null;
+		try {
+			data = text ? JSON.parse(text) : null;
+		} catch {
+			data = null;
+		}
+		if (!response.ok) {
+			const detail = data?.message || data?.Error || data?.error || text.slice(0, 200);
+			const code = data?.code ? ` ${data.code}` : '';
+			const error = new Error(`${providerName} 发送失败（HTTP ${response.status}${code}）：${detail}`);
+			error.providerRejected = true;
+			throw error;
+		}
+		return data;
+	},
+
+	async sendByBrevo(apiKey, params) {
+		const attachments = [];
+		for (const attachment of params.attachments) {
+			const content = await this.toAttachmentBase64(attachment);
+			if (!content) continue;
+			attachments.push({ content, name: attachment.filename || 'attachment' });
+		}
+		const body = {
+			sender: { name: params.name, email: params.accountEmail },
+			to: params.receiveEmail.map(email => ({ email })),
+			subject: params.subject || '(no subject)'
+		};
+		if (params.ccEmail.length > 0) body.cc = params.ccEmail.map(email => ({ email }));
+		if (params.bccEmail.length > 0) body.bcc = params.bccEmail.map(email => ({ email }));
+		if (params.html) body.htmlContent = params.html;
+		if (params.text) body.textContent = params.text;
+		if (!body.htmlContent && !body.textContent) body.textContent = ' ';
+		if (attachments.length > 0) body.attachment = attachments;
+		if (params.sendType === 'reply' && params.messageId) {
+			body.headers = {
+				'in-reply-to': params.messageId,
+				'references': params.messageId
+			};
+		}
+		const data = await this.providerFetch('Brevo', 'https://api.brevo.com/v3/smtp/email', {
+			method: 'POST',
+			headers: {
+				'api-key': apiKey,
+				'content-type': 'application/json',
+				'accept': 'application/json'
+			},
+			body: JSON.stringify(body)
+		});
+		return { id: data?.messageId };
+	},
+
+	async sendByElastic(apiKey, params) {
+		const attachments = [];
+		for (const attachment of params.attachments) {
+			const content = await this.toAttachmentBase64(attachment);
+			if (!content) continue;
+			attachments.push({
+				BinaryContent: content,
+				Name: attachment.filename || 'attachment',
+				ContentType: attachment.contentType || attachment.mimeType || attachment.type || 'application/octet-stream'
+			});
+		}
+		const bodyParts = [];
+		if (params.html) bodyParts.push({ ContentType: 'HTML', Content: params.html });
+		if (params.text) bodyParts.push({ ContentType: 'PlainText', Content: params.text });
+		if (bodyParts.length === 0) bodyParts.push({ ContentType: 'PlainText', Content: ' ' });
+		const content = {
+			From: `${params.name} <${params.accountEmail}>`,
+			Subject: params.subject || '(no subject)',
+			Body: bodyParts
+		};
+		if (attachments.length > 0) content.Attachments = attachments;
+		if (params.sendType === 'reply' && params.messageId) {
+			content.Headers = {
+				'in-reply-to': params.messageId,
+				'references': params.messageId
+			};
+		}
+		const recipients = { To: [...params.receiveEmail] };
+		if (params.ccEmail.length > 0) recipients.CC = [...params.ccEmail];
+		if (params.bccEmail.length > 0) recipients.BCC = [...params.bccEmail];
+		const data = await this.providerFetch('Elastic Email', 'https://api.elasticemail.com/v4/emails/transactional', {
+			method: 'POST',
+			headers: {
+				'X-ElasticEmail-ApiKey': apiKey,
+				'content-type': 'application/json'
+			},
+			body: JSON.stringify({
+				Recipients: recipients,
+				Content: content,
+				Options: { TrackOpens: false, TrackClicks: false }
+			})
+		});
+		return { id: data?.MessageID || data?.TransactionID };
 	},
 
 	// 三个渠道共用的发件记录保存：恢复正文图片 URL、保存附件并更新发送计数。
