@@ -699,13 +699,19 @@ const emailService = {
 			}
 		}
 		if (!routes || typeof routes !== 'object') {
-			routes = { 'huizz.dpdns.org': ['resend'], '*': ['brevo', 'elastic'] };
+			routes = {
+				'huizz.dpdns.org': ['resend'],
+				'huizzm.dpdns.org': ['sendpulse', 'elastic', 'brevo'],
+				'huizzm021.loc.cc': ['sendpulse', 'elastic', 'brevo'],
+				'*': ['elastic', 'brevo']
+			};
 		}
 		const list = routes[domain] || routes['*'] || [];
 		const available = {
 			resend: !!resendToken,
 			brevo: !!c.env.BREVO_API_KEY,
-			elastic: !!c.env.ELASTIC_API_KEY
+			elastic: !!c.env.ELASTIC_API_KEY,
+			sendpulse: !!c.env.SENDPULSE_API_KEY
 		};
 		return (Array.isArray(list) ? list : []).filter(channel => available[channel]);
 	},
@@ -734,6 +740,8 @@ const emailService = {
 						result = await this.sendByBrevo(c.env.BREVO_API_KEY, params);
 					} else if (channel === 'elastic') {
 						result = await this.sendByElastic(c.env.ELASTIC_API_KEY, params);
+					} else if (channel === 'sendpulse') {
+						result = await this.sendBySendPulse(c.env.SENDPULSE_API_KEY, params);
 					}
 					result = { ...result, channel };
 					break;
@@ -857,6 +865,40 @@ const emailService = {
 			})
 		});
 		return { id: data?.MessageID || data?.TransactionID };
+	},
+
+	async sendBySendPulse(apiKey, params) {
+		const attachments = {};
+		for (const attachment of params.attachments) {
+			const content = await this.toAttachmentBase64(attachment);
+			if (!content) continue;
+			attachments[attachment.filename || 'attachment'] = content;
+		}
+		const email = {
+			subject: params.subject || '(no subject)',
+			from: { name: params.name, email: params.accountEmail },
+			to: params.receiveEmail.map(email => ({ email }))
+		};
+		if (params.ccEmail.length > 0) email.cc = params.ccEmail.map(email => ({ email }));
+		if (params.bccEmail.length > 0) email.bcc = params.bccEmail.map(email => ({ email }));
+		if (params.html) email.html = btoa(unescape(encodeURIComponent(params.html)));
+		if (params.text) email.text = params.text;
+		if (!email.html && !email.text) email.text = ' ';
+		if (Object.keys(attachments).length > 0) email.attachments = attachments;
+		const data = await this.providerFetch('SendPulse', 'https://api.sendpulse.com/smtp/emails', {
+			method: 'POST',
+			headers: {
+				'Authorization': `Bearer ${apiKey}`,
+				'content-type': 'application/json'
+			},
+			body: JSON.stringify({ email })
+		});
+		if (data && data.result === false) {
+			const error = new Error(`SendPulse 发送失败：${data.message || JSON.stringify(data).slice(0, 200)}`);
+			error.providerRejected = true;
+			throw error;
+		}
+		return { id: data?.id };
 	},
 
 	// 三个渠道共用的发件记录保存：恢复正文图片 URL、保存附件并更新发送计数。
